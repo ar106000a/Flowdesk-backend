@@ -1,15 +1,14 @@
 import { google } from "googleapis";
 import nodemailer from "nodemailer";
 
-async function getTransporter() {
-  // Quick sanity check — fail loudly if env vars are missing instead of
-  // letting Gmail return a cryptic 530 error
+async function getOAuthClient() {
   const required = [
     "GMAIL_CLIENT_ID",
     "GMAIL_CLIENT_SECRET",
     "GMAIL_REFRESH_TOKEN",
     "EMAIL_USER",
   ];
+  
   const missing = required.filter((key) => !process.env[key]);
   if (missing.length > 0) {
     throw new Error(`Missing Gmail env vars: ${missing.join(", ")}`);
@@ -18,40 +17,17 @@ async function getTransporter() {
   const oauth2Client = new google.auth.OAuth2(
     process.env.GMAIL_CLIENT_ID,
     process.env.GMAIL_CLIENT_SECRET,
-    "https://developers.google.com/oauthplayground",
+    "https://developers.google.com/oauthplayground"
   );
 
+  // You don't need to manually fetch the access token anymore!
+  // The googleapis client automatically refreshes it under the hood 
+  // as long as you provide the refresh_token here.
   oauth2Client.setCredentials({
     refresh_token: process.env.GMAIL_REFRESH_TOKEN,
   });
 
-  let accessToken;
-  try {
-    const tokenResponse = await oauth2Client.getAccessToken();
-    accessToken = tokenResponse.token;
-  } catch (err) {
-    // This is the real error — surfaces invalid_grant, expired token, etc.
-    console.error("[Gmail OAuth] Failed to get access token:", err.message);
-    throw new Error(`Gmail OAuth token refresh failed: ${err.message}`);
-  }
-
-  if (!accessToken) {
-    throw new Error(
-      "Gmail OAuth returned an empty access token — refresh token may be invalid or revoked",
-    );
-  }
-
-  return nodemailer.createTransport({
-    service: "gmail",
-    auth: {
-      type: "OAuth2",
-      user: process.env.EMAIL_USER,
-      clientId: process.env.GMAIL_CLIENT_ID,
-      clientSecret: process.env.GMAIL_CLIENT_SECRET,
-      refreshToken: process.env.GMAIL_REFRESH_TOKEN,
-      accessToken,
-    },
-  });
+  return oauth2Client;
 }
 
 export async function sendInvoiceEmail({
@@ -64,7 +40,8 @@ export async function sendInvoiceEmail({
   pdfFileName,
   replyTo,
 }) {
-  const transporter = await getTransporter();
+  const oauth2Client = await getOAuthClient();
+  const gmail = google.gmail({ version: "v1", auth: oauth2Client });
 
   const subject = `Invoice ${invoiceNumber} from Flowdesk`;
 
@@ -119,5 +96,28 @@ export async function sendInvoiceEmail({
       : [],
   };
 
-  await transporter.sendMail(mailOptions);
+  // 1. Use Nodemailer to compile the raw email with attachments (Bypasses SMTP)
+  const transporter = nodemailer.createTransport({
+    streamTransport: true,
+    buffer: true,
+  });
+
+  const info = await transporter.sendMail(mailOptions);
+  
+  // Gmail API requires the email string to be base64url encoded
+  const rawMessage = info.message.toString("base64url");
+
+  // 2. Send over standard HTTPS using the Gmail REST API
+  try {
+    await gmail.users.messages.send({
+      userId: "me",
+      requestBody: {
+        raw: rawMessage,
+      },
+    });
+    console.log(`[Invoice] Successfully sent ${invoiceNumber}`);
+  } catch (err) {
+    console.error("[Invoice] Failed to send email via API:", err.message);
+    throw err;
+  }
 }
