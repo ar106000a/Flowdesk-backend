@@ -1,6 +1,16 @@
 import jwt from "jsonwebtoken";
 import { AppError } from "../utils/AppError.js";
 
+// Verifies an access token and returns the user it belongs to. Throws if it is
+// missing, expired or tampered with. Also used by the socket handshake.
+export function verifyAccessToken(token) {
+  const decoded = jwt.verify(token, process.env.JWT_ACCESS_SECRET);
+  return {
+    id: decoded.sub || decoded.id || decoded.userId,
+    email: decoded.email,
+  };
+}
+
 // This middleware runs before every protected route handler
 // It reads the JWT from the Authorization header, verifies it,
 // and attaches the decoded user payload to req.user
@@ -30,14 +40,9 @@ export function authenticate(req, res, next) {
   // 3. Verify the token using the same secret the auth-wrapper used to sign it
   //    If expired or tampered with, jwt.verify throws — we catch it below
   try {
-    const decoded = jwt.verify(token, process.env.JWT_ACCESS_SECRET);
-
     // 4. Attach user info to the request so route handlers can use it
     //    req.user.id is the most used — it's the user's UUID from Supabase auth
-    req.user = {
-      id: decoded.sub || decoded.id || decoded.userId,
-      email: decoded.email,
-    };
+    req.user = verifyAccessToken(token);
 
     next();
   } catch (err) {

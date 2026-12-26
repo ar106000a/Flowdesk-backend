@@ -1,4 +1,4 @@
-import supabase from "../lib/supabase.js";
+import { getProjectMember } from "../lib/projectAccess.js";
 import { AppError } from "../utils/AppError.js";
 
 // This middleware runs AFTER authenticate on any route that involves a project
@@ -19,14 +19,9 @@ export async function authorizeProject(req, res, next) {
       return next(new AppError("Project ID is required", 400));
     }
 
-    const { data: member, error } = await supabase
-      .from("project_members")
-      .select("id, role")
-      .eq("project_id", projectId)
-      .eq("user_id", userId)
-      .single();
+    const member = await getProjectMember(projectId, userId);
 
-    if (error || !member) {
+    if (!member) {
       // Don't reveal whether the project exists — just say forbidden
       return next(new AppError("You do not have access to this project", 403));
     }

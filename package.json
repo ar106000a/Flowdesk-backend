@@ -6,7 +6,8 @@
   "type": "module",
   "scripts": {
     "dev": "nodemon src/index.js",
-    "start": "node src/index.js"
+    "start": "node src/index.js",
+    "test": "node tests/run.js"
   },
   "dependencies": {
     "@sparticuz/chromium": "^147.0.0",
@@ -22,6 +23,7 @@
     "stripe": "^14.9.0"
   },
   "devDependencies": {
-    "nodemon": "^3.0.2"
+    "nodemon": "^3.0.2",
+    "socket.io-client": "^4.8.4"
   }
 }
