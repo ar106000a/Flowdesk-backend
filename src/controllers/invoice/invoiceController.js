@@ -1,5 +1,11 @@
 import supabase from "../../lib/supabase.js";
 import { AppError } from "../../utils/AppError.js";
+import {
+  assertLogsBillable,
+  assertNotBilled,
+  collectLogIds,
+  parseTimeLogIds,
+} from "../../lib/billing.js";
 
 // ─── Helper: generate next invoice number from PG sequence ───────────────────
 // CRITICAL: never generate invoice numbers in JS with COUNT(*) + 1
@@ -139,7 +145,7 @@ export async function createInvoice(req, res, next) {
         quantity,
         unit_price: unitPrice,
         amount: Math.round(quantity * unitPrice * 100) / 100,
-        time_log_ids: item.time_log_ids ?? null,
+        time_log_ids: parseTimeLogIds(item.time_log_ids, idx + 1),
         position: idx,
       };
     });
@@ -149,6 +155,9 @@ export async function createInvoice(req, res, next) {
     const taxRate = Number(tax_rate) || 0;
     const taxAmount = Math.round(subtotal * (taxRate / 100) * 100) / 100;
     const total = Math.round((subtotal + taxAmount) * 100) / 100;
+
+    const logIds = collectLogIds(items);
+    await assertLogsBillable(projectId, logIds);
 
     // 1. Generate invoice number atomically via PG sequence
     const invoiceNumber = await getNextInvoiceNumber();
@@ -192,9 +201,34 @@ export async function createInvoice(req, res, next) {
       throw new AppError(itemsError.message, 500);
     }
 
+    // 4. Check the hours again now that ours are saved. If two requests billed
+    //    the same hours at once, both passed the first check but at least one
+    //    sees the other here and backs out.
+    try {
+      await assertNotBilled(projectId, logIds, invoice.id);
+    } catch (err) {
+      await supabase.from("invoices").delete().eq("id", invoice.id);
+      throw err;
+    }
+
     res.status(201).json({ data: { ...invoice, line_items: insertedItems } });
   } catch (err) {
     next(err);
+  }
+}
+
+// Undoes an update: the changed columns and all line items
+async function restoreInvoice(previous, updates, previousLines) {
+  const columns = Object.fromEntries(
+    Object.keys(updates).map((key) => [key, previous[key]]),
+  );
+  await supabase.from("invoices").update(columns).eq("id", previous.id);
+  await supabase
+    .from("invoice_line_items")
+    .delete()
+    .eq("invoice_id", previous.id);
+  if (previousLines.length > 0) {
+    await supabase.from("invoice_line_items").insert(previousLines);
   }
 }
 
@@ -218,7 +252,7 @@ export async function updateInvoice(req, res, next) {
     // Fetch invoice to check ownership + current status
     const { data: existing, error: fetchError } = await supabase
       .from("invoices")
-      .select("id, owner_id, status, project_id")
+      .select("*")
       .eq("id", invoiceId)
       .single();
 
@@ -238,6 +272,27 @@ export async function updateInvoice(req, res, next) {
     if (due_date !== undefined) updates.due_date = due_date || null;
     if (notes !== undefined) updates.notes = notes?.trim() || null;
     if (status !== undefined) updates.status = status;
+
+    // Hours to re-check once everything is saved: set when the lines change, or
+    // when a cancelled invoice comes back and claims its hours again
+    let logIds = [];
+    let previousLines = null;
+    const willBeActive = (status ?? existing.status) !== "cancelled";
+    const isRestoring = existing.status === "cancelled" && willBeActive;
+
+    if (Array.isArray(line_items) || isRestoring) {
+      const { data, error } = await supabase
+        .from("invoice_line_items")
+        .select("*")
+        .eq("invoice_id", invoiceId);
+      if (error) throw new AppError(error.message, 500);
+      previousLines = data;
+    }
+
+    if (isRestoring && !Array.isArray(line_items)) {
+      logIds = collectLogIds(previousLines);
+      await assertNotBilled(existing.project_id, logIds, invoiceId);
+    }
 
     // If line items are being replaced, recalculate totals
     if (Array.isArray(line_items)) {
@@ -262,7 +317,7 @@ export async function updateInvoice(req, res, next) {
           quantity,
           unit_price: unitPrice,
           amount: Math.round(quantity * unitPrice * 100) / 100,
-          time_log_ids: item.time_log_ids ?? null,
+          time_log_ids: parseTimeLogIds(item.time_log_ids, idx + 1),
           position: idx,
         };
       });
@@ -279,6 +334,9 @@ export async function updateInvoice(req, res, next) {
       updates.tax_amount = taxAmount;
       updates.total = total;
       if (taxRate !== undefined) updates.tax_rate = taxRate;
+
+      logIds = collectLogIds(items);
+      await assertLogsBillable(existing.project_id, logIds, invoiceId);
 
       // Replace line items: delete old, insert new
       await supabase
@@ -323,6 +381,16 @@ export async function updateInvoice(req, res, next) {
       .single();
 
     if (error) throw new AppError(error.message, 500);
+
+    // Same second check as createInvoice. On a clash, put everything back.
+    if (willBeActive) {
+      try {
+        await assertNotBilled(existing.project_id, logIds, invoiceId);
+      } catch (err) {
+        await restoreInvoice(existing, updates, previousLines);
+        throw err;
+      }
+    }
 
     const { data: lineItemsResult } = await supabase
       .from("invoice_line_items")

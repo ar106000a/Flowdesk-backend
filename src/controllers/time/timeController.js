@@ -1,6 +1,7 @@
 import supabase from '../../lib/supabase.js'
 import { AppError } from '../../utils/AppError.js'
 import { getIO } from '../../lib/socket.js'
+import { getUnbilledLogs } from '../../lib/billing.js'
 
 // ─── GET /api/projects/:projectId/tasks/:taskId/time ──────────────────────────
 export async function getTimeLogs(req, res, next) {
@@ -93,6 +94,18 @@ export async function deleteTimeLog(req, res, next) {
     })
 
     res.json({ data: { message: 'Time log deleted' } })
+  } catch (err) {
+    next(err)
+  }
+}
+
+// ─── GET /api/projects/:projectId/time/unbilled ───────────────────────────────
+// Billable hours that are not on an invoice yet
+export async function getUnbilledTime(req, res, next) {
+  try {
+    const logs = await getUnbilledLogs(req.params.projectId)
+    const totalMinutes = logs.reduce((sum, log) => sum + log.minutes, 0)
+    res.json({ data: { logs, totalMinutes } })
   } catch (err) {
     next(err)
   }
